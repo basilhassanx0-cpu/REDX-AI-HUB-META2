@@ -1,7 +1,9 @@
-name: Build REDX AI HUB Android APK
+name: Build REDX NATIVE Android APK
 
 on:
   workflow_dispatch:
+  push:
+    branches: [ main, master ]
 
 permissions:
   contents: read
@@ -9,7 +11,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
@@ -21,168 +23,93 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      # GitHub-hosted Ubuntu runners already include Android command-line tools.
-      # Avoid a separate SDK setup action, which caused the previous sdkmanager error.
       - name: Install Android SDK packages
         shell: bash
         run: |
           set -euo pipefail
-          echo "ANDROID_HOME=${ANDROID_HOME:-}" 
           if [ -z "${ANDROID_HOME:-}" ]; then
-            echo "ANDROID_HOME is not configured on this runner."
+            echo "ANDROID_HOME is missing"
             exit 1
           fi
-          SDKMANAGER="$(command -v sdkmanager || true)"
-          if [ -z "$SDKMANAGER" ]; then
-            for candidate in "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "$ANDROID_HOME/tools/bin/sdkmanager"; do
-              if [ -x "$candidate" ]; then SDKMANAGER="$candidate"; break; fi
-            done
-          fi
-          if [ -z "$SDKMANAGER" ]; then
-            echo "sdkmanager was not found in the preinstalled Android SDK."
-            exit 1
-          fi
-          yes | "$SDKMANAGER" --licenses >/dev/null || true
-          "$SDKMANAGER" --install "platform-tools" "platforms;android-34" "build-tools;34.0.0"
 
-      - name: Find and extract REDX project ZIP
+          SDKMANAGER="$(command -v sdkmanager || true)"
+
+          if [ -z "$SDKMANAGER" ]; then
+            SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          fi
+
+          if [ ! -x "$SDKMANAGER" ]; then
+            echo "sdkmanager not found"
+            exit 1
+          fi
+
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" --install \
+            "platform-tools" \
+            "platforms;android-34" \
+            "build-tools;34.0.0"
+
+      - name: Extract REDX NATIVE project
         shell: bash
         run: |
           set -euo pipefail
-          ZIP_FILE="REDX_AI_CLAUDE_STARTER_PACK.zip"
+
+          ZIP_FILE="REDX_NATIVE_phase3 (1).zip"
+
           if [ ! -f "$ZIP_FILE" ]; then
-            echo "Missing $ZIP_FILE in the repository root."
-            echo "Upload the starter ZIP to the top level of the repository, next to this workflow."
+            echo "REDX NATIVE ZIP file not found"
+            ls -la
             exit 1
           fi
+
           mkdir -p extracted
           unzip -q "$ZIP_FILE" -d extracted
-          INDEX_FILE="$(find extracted -type f -name index.html -print -quit)"
-          if [ -z "$INDEX_FILE" ]; then
-            echo "No index.html was found inside the starter ZIP."
-            exit 1
-          fi
-          mkdir -p app/src/main/assets/www
-          cp -R "$(dirname "$INDEX_FILE")"/. app/src/main/assets/www/
-          test -s app/src/main/assets/www/index.html
 
-      - name: Create Android WebView project
+          echo "Extracted project files:"
+          find extracted -maxdepth 4 -type f | head -100
+
+      - name: Locate Android project
+        id: locate
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p app/src/main/java/com/redx/aihub
-          cat > settings.gradle <<'EOF'
-          pluginManagement {
-              repositories { google(); mavenCentral(); gradlePluginPortal() }
-          }
-          dependencyResolutionManagement {
-              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
-              repositories { google(); mavenCentral() }
-          }
-          rootProject.name = 'REDX-AI-HUB'
-          include ':app'
-          EOF
 
-          cat > build.gradle <<'EOF'
-          plugins {
-              id 'com.android.application' version '8.5.2' apply false
-          }
-          EOF
+          SETTINGS="$(find extracted -maxdepth 6 -type f \
+            \( -name settings.gradle -o -name settings.gradle.kts \) \
+            -not -path '*/node_modules/*' \
+            | head -n 1)"
 
-          cat > gradle.properties <<'EOF'
-          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
-          android.useAndroidX=true
-          EOF
+          if [ -z "$SETTINGS" ]; then
+            echo "Android settings.gradle was not found in ZIP"
+            exit 1
+          fi
 
-          cat > app/build.gradle <<'EOF'
-          plugins {
-              id 'com.android.application'
-          }
+          DIR="$(dirname "$SETTINGS")"
 
-          android {
-              namespace 'com.redx.aihub'
-              compileSdk 34
+          if [ ! -f "$DIR/app/build.gradle" ] && \
+             [ ! -f "$DIR/app/build.gradle.kts" ]; then
+            echo "Android app Gradle file was not found"
+            exit 1
+          fi
 
-              defaultConfig {
-                  applicationId 'com.redx.aihub'
-                  minSdk 26
-                  targetSdk 28
-                  versionCode 1
-                  versionName '1.0'
-              }
-          }
-          EOF
-
-          cat > app/src/main/AndroidManifest.xml <<'EOF'
-          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-              <uses-permission android:name="android.permission.INTERNET" />
-              <application
-                  android:allowBackup="true"
-                  android:label="REDX AI HUB"
-                  android:usesCleartextTraffic="false"
-                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
-                  <activity
-                      android:name=".MainActivity"
-                      android:exported="true">
-                      <intent-filter>
-                          <action android:name="android.intent.action.MAIN" />
-                          <category android:name="android.intent.category.LAUNCHER" />
-                      </intent-filter>
-                  </activity>
-              </application>
-          </manifest>
-          EOF
-
-          cat > app/src/main/java/com/redx/aihub/MainActivity.java <<'EOF'
-          package com.redx.aihub;
-
-          import android.app.Activity;
-          import android.os.Bundle;
-          import android.webkit.WebChromeClient;
-          import android.webkit.WebSettings;
-          import android.webkit.WebView;
-          import android.webkit.WebViewClient;
-
-          public class MainActivity extends Activity {
-              private WebView webView;
-
-              @Override
-              protected void onCreate(Bundle savedInstanceState) {
-                  super.onCreate(savedInstanceState);
-                  webView = new WebView(this);
-                  WebSettings settings = webView.getSettings();
-                  settings.setJavaScriptEnabled(true);
-                  settings.setDomStorageEnabled(true);
-                  settings.setAllowFileAccess(true);
-                  settings.setAllowContentAccess(true);
-                  webView.setWebViewClient(new WebViewClient());
-                  webView.setWebChromeClient(new WebChromeClient());
-                  setContentView(webView);
-                  webView.loadUrl("file:///android_asset/www/index.html");
-              }
-
-              @Override
-              public void onBackPressed() {
-                  if (webView != null && webView.canGoBack()) {
-                      webView.goBack();
-                  } else {
-                      super.onBackPressed();
-                  }
-              }
-          }
-          EOF
+          echo "Android project: $DIR"
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
 
       - name: Set up Gradle 8.7
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
 
-      - name: Build debug APK
-        run: gradle --no-daemon --stacktrace assembleDebug
+      - name: Build REDX NATIVE APK
+        working-directory: ${{ steps.locate.outputs.dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gradle --no-daemon --stacktrace assembleDebug
 
-      - name: Upload APK artifact
+      - name: Upload REDX NATIVE APK
         uses: actions/upload-artifact@v4
         with:
-          name: REDX-AI-HUB-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: REDX-NATIVE-APK
+          path: ${{ steps.locate.outputs.dir }}/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
