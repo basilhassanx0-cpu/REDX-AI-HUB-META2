@@ -1,29 +1,23 @@
-name: REDX AI HUB - Android Build
+name: Build REDX NATIVE Android APK
 
 on:
   workflow_dispatch:
   push:
-    branches:
-      - main
+    branches: [ main, master ]
 
 permissions:
   contents: read
 
-concurrency:
-  group: redx-android-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   build:
-    name: Prepare Android SDK and Build APK
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 17
+      - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -32,94 +26,109 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
 
-      - name: Accept Android SDK licenses automatically
+      - name: Install Android SDK packages
         shell: bash
         run: |
-          yes | sdkmanager --licenses
+          set -euo pipefail
 
-      - name: Install Android SDK components
-        shell: bash
-        run: |
-          sdkmanager --install \
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -z "$SDK_ROOT" ]; then
+            echo "ERROR: ANDROID_HOME and ANDROID_SDK_ROOT are both missing."
+            exit 1
+          fi
+
+          if command -v sdkmanager >/dev/null 2>&1; then
+            SDKMANAGER="$(command -v sdkmanager)"
+          elif [ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          else
+            echo "ERROR: sdkmanager was not found."
+            find "$SDK_ROOT" -type f -name sdkmanager 2>/dev/null || true
+            exit 1
+          fi
+
+          echo "Using Android SDK: $SDK_ROOT"
+          echo "Using sdkmanager: $SDKMANAGER"
+
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null 2>&1 || true
+
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install \
             "platform-tools" \
-            "platforms;android-35" \
-            "build-tools;35.0.0"
-          sdkmanager --list_installed
+            "platforms;android-34" \
+            "build-tools;34.0.0"
 
-      - name: Verify Android SDK
+      - name: Extract REDX NATIVE project
         shell: bash
         run: |
-          echo "ANDROID_HOME=${ANDROID_HOME}"
-          adb version
-          test -d "${ANDROID_HOME}/platforms/android-35"
-          test -d "${ANDROID_HOME}/build-tools/35.0.0"
+          set -euo pipefail
 
-      - name: Install ZIP utility
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y unzip
-
-      - name: Find and extract project archive
-        shell: bash
-        run: |
-          ZIP_FILE="$(find . -type f -name 'REDX_AI_HUB_ULTIMATE.zip' -not -path './.git/*' -print -quit)"
-          if [ -z "$ZIP_FILE" ]; then
-            echo "::error::REDX_AI_HUB_ULTIMATE.zip was not found. Upload it to the repository."
-            exit 1
-          fi
-          mkdir -p "$GITHUB_WORKSPACE/extracted"
-          unzip -q "$ZIP_FILE" -d "$GITHUB_WORKSPACE/extracted"
-          echo "Archive extracted successfully."
-
-      - name: Locate Android Gradle project
-        shell: bash
-        run: |
-          SETTINGS_FILE="$(find "$GITHUB_WORKSPACE/extracted" -type f \( -name settings.gradle -o -name settings.gradle.kts \) -print -quit)"
-          if [ -z "$SETTINGS_FILE" ]; then
-            echo "::error::No settings.gradle or settings.gradle.kts found inside the ZIP. The archive does not contain a complete Android Gradle project."
+          ZIP_FILE="REDX_NATIVE_phase3 (1).zip"
+          if [ ! -f "$ZIP_FILE" ]; then
+            echo "ERROR: ZIP file not found: $ZIP_FILE"
+            echo "Files in repository root:"
+            ls -la
             exit 1
           fi
 
-          PROJECT_DIR="$(dirname "$SETTINGS_FILE")"
-          if [ ! -f "$PROJECT_DIR/app/build.gradle" ] && [ ! -f "$PROJECT_DIR/app/build.gradle.kts" ]; then
-            echo "::error::The app module Gradle build file is missing."
+          mkdir -p extracted
+          unzip -q "$ZIP_FILE" -d extracted
+
+          echo "Extracted project files:"
+          find extracted -maxdepth 4 -type f | head -100
+
+      - name: Locate Android project
+        id: locate
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SETTINGS="$(find extracted -maxdepth 8 -type f \
+            \( -name settings.gradle -o -name settings.gradle.kts \) \
+            -not -path '*/node_modules/*' \
+            -not -path '*/.gradle/*' \
+            | head -n 1 || true)"
+
+          if [ -z "$SETTINGS" ]; then
+            echo "ERROR: settings.gradle or settings.gradle.kts was not found inside the ZIP."
+            echo "ZIP contents:"
+            find extracted -maxdepth 6 -type f | head -200
             exit 1
           fi
 
-          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Found Android project at: $PROJECT_DIR"
+          PROJECT_DIR="$(dirname "$SETTINGS")"
 
-      - name: Set up Gradle
+          if [ ! -f "$PROJECT_DIR/app/build.gradle" ] && \
+             [ ! -f "$PROJECT_DIR/app/build.gradle.kts" ]; then
+            echo "ERROR: app/build.gradle or app/build.gradle.kts was not found."
+            echo "Detected project directory: $PROJECT_DIR"
+            find "$PROJECT_DIR" -maxdepth 3 -type f | head -100
+            exit 1
+          fi
+
+          echo "Android project: $PROJECT_DIR"
+          echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Gradle 8.7
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.9'
+          gradle-version: '8.7'
 
-      - name: Build Debug APK
+      - name: Build REDX NATIVE APK
+        working-directory: ${{ steps.locate.outputs.dir }}
         shell: bash
         run: |
-          cd "$PROJECT_DIR"
+          set -euo pipefail
+
           if [ -f "./gradlew" ]; then
             chmod +x ./gradlew
-            ./gradlew --no-daemon --stacktrace :app:assembleDebug
+            ./gradlew --no-daemon --stacktrace assembleDebug
           else
-            gradle --no-daemon --stacktrace :app:assembleDebug
+            gradle --no-daemon --stacktrace assembleDebug
           fi
 
-      - name: Collect generated APK
-        shell: bash
-        run: |
-          mkdir -p "$GITHUB_WORKSPACE/apk-output"
-          find "$PROJECT_DIR" -type f -path '*/build/outputs/apk/debug/*.apk' -exec cp {} "$GITHUB_WORKSPACE/apk-output/" \;
-          if ! find "$GITHUB_WORKSPACE/apk-output" -type f -name '*.apk' -print -quit | grep -q .; then
-            echo "::error::The build did not produce a Debug APK."
-            exit 1
-          fi
-          ls -lh "$GITHUB_WORKSPACE/apk-output"
-
-      - name: Upload Debug APK
+      - name: Upload REDX NATIVE APK
         uses: actions/upload-artifact@v4
         with:
-          name: REDX-AI-HUB-DEBUG-APK
-          path: apk-output/*.apk
+          name: REDX-NATIVE-APK
+          path: ${{ steps.locate.outputs.dir }}/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
-          retention-days: 14
