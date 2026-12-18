@@ -1,4 +1,3 @@
-
 name: Build REDX AI HUB Android APK
 
 on:
@@ -10,39 +9,64 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Java
+      - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Find and extract REDX source ZIP
+      # GitHub-hosted Ubuntu runners already include Android command-line tools.
+      # Avoid a separate SDK setup action, which caused the previous sdkmanager error.
+      - name: Install Android SDK packages
         shell: bash
         run: |
           set -euo pipefail
-          ZIP_FILE="$(find . -maxdepth 1 -type f -iname '*.zip' | head -n 1)"
-          if [ -z "${ZIP_FILE}" ]; then
-            echo "No project ZIP found in repository root."
+          echo "ANDROID_HOME=${ANDROID_HOME:-}" 
+          if [ -z "${ANDROID_HOME:-}" ]; then
+            echo "ANDROID_HOME is not configured on this runner."
+            exit 1
+          fi
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          if [ -z "$SDKMANAGER" ]; then
+            for candidate in "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "$ANDROID_HOME/tools/bin/sdkmanager"; do
+              if [ -x "$candidate" ]; then SDKMANAGER="$candidate"; break; fi
+            done
+          fi
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager was not found in the preinstalled Android SDK."
+            exit 1
+          fi
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" --install "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Find and extract REDX project ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIP_FILE="REDX_AI_CLAUDE_STARTER_PACK.zip"
+          if [ ! -f "$ZIP_FILE" ]; then
+            echo "Missing $ZIP_FILE in the repository root."
+            echo "Upload the starter ZIP to the top level of the repository, next to this workflow."
+            exit 1
+          fi
+          mkdir -p extracted
+          unzip -q "$ZIP_FILE" -d extracted
+          INDEX_FILE="$(find extracted -type f -name index.html -print -quit)"
+          if [ -z "$INDEX_FILE" ]; then
+            echo "No index.html was found inside the starter ZIP."
             exit 1
           fi
           mkdir -p app/src/main/assets/www
-          unzip -q "$ZIP_FILE" -d extracted
-          INDEX_FILE="$(find extracted -type f -name index.html | head -n 1)"
-          if [ -z "${INDEX_FILE}" ]; then
-            echo "The ZIP does not contain index.html."
-            exit 1
-          fi
-          WEB_ROOT="$(dirname "$INDEX_FILE")"
-          cp -R "$WEB_ROOT"/. app/src/main/assets/www/
+          cp -R "$(dirname "$INDEX_FILE")"/. app/src/main/assets/www/
+          test -s app/src/main/assets/www/index.html
 
-      - name: Create Android project files
+      - name: Create Android WebView project
         shell: bash
         run: |
           set -euo pipefail
@@ -55,25 +79,30 @@ jobs:
               repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
               repositories { google(); mavenCentral() }
           }
-          rootProject.name = "REDXAIHub"
-          include(":app")
+          rootProject.name = 'REDX-AI-HUB'
+          include ':app'
           EOF
+
           cat > build.gradle <<'EOF'
           plugins {
-              id 'com.android.application' version '8.2.2' apply false
+              id 'com.android.application' version '8.5.2' apply false
           }
           EOF
+
           cat > gradle.properties <<'EOF'
           org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
           android.useAndroidX=true
           EOF
+
           cat > app/build.gradle <<'EOF'
           plugins {
               id 'com.android.application'
           }
+
           android {
               namespace 'com.redx.aihub'
               compileSdk 34
+
               defaultConfig {
                   applicationId 'com.redx.aihub'
                   minSdk 26
@@ -83,18 +112,18 @@ jobs:
               }
           }
           EOF
+
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.INTERNET" />
               <application
                   android:allowBackup="true"
                   android:label="REDX AI HUB"
-                  android:theme="@android:style/Theme.Material.Light.NoActionBar"
-                  android:usesCleartextTraffic="false">
+                  android:usesCleartextTraffic="false"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
                   <activity
                       android:name=".MainActivity"
-                      android:exported="true"
-                      android:configChanges="keyboard|keyboardHidden|orientation|screenSize">
+                      android:exported="true">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
                           <category android:name="android.intent.category.LAUNCHER" />
@@ -103,16 +132,16 @@ jobs:
               </application>
           </manifest>
           EOF
+
           cat > app/src/main/java/com/redx/aihub/MainActivity.java <<'EOF'
           package com.redx.aihub;
 
           import android.app.Activity;
           import android.os.Bundle;
           import android.webkit.WebChromeClient;
+          import android.webkit.WebSettings;
           import android.webkit.WebView;
           import android.webkit.WebViewClient;
-          import android.webkit.WebSettings;
-          import android.view.Window;
 
           public class MainActivity extends Activity {
               private WebView webView;
@@ -120,12 +149,12 @@ jobs:
               @Override
               protected void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
-                  requestWindowFeature(Window.FEATURE_NO_TITLE);
                   webView = new WebView(this);
                   WebSettings settings = webView.getSettings();
                   settings.setJavaScriptEnabled(true);
                   settings.setDomStorageEnabled(true);
                   settings.setAllowFileAccess(true);
+                  settings.setAllowContentAccess(true);
                   webView.setWebViewClient(new WebViewClient());
                   webView.setWebChromeClient(new WebChromeClient());
                   setContentView(webView);
@@ -134,23 +163,26 @@ jobs:
 
               @Override
               public void onBackPressed() {
-                  if (webView != null && webView.canGoBack()) webView.goBack();
-                  else super.onBackPressed();
+                  if (webView != null && webView.canGoBack()) {
+                      webView.goBack();
+                  } else {
+                      super.onBackPressed();
+                  }
               }
           }
           EOF
 
-      - name: Install Gradle
+      - name: Set up Gradle 8.7
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.2'
+          gradle-version: '8.7'
 
       - name: Build debug APK
-        run: gradle --no-daemon assembleDebug
+        run: gradle --no-daemon --stacktrace assembleDebug
 
-      - name: Upload APK
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: REDX-AI-HUB-debug-APK
+          name: REDX-AI-HUB-APK
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
