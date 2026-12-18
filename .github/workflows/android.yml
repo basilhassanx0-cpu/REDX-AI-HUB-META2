@@ -1,4 +1,4 @@
-name: REDX AI HUB Android APK Build
+name: REDX AI HUB - Android Build
 
 on:
   workflow_dispatch:
@@ -9,107 +9,132 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: redx-android-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
+    name: Prepare Android SDK and Build APK
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Java 17
+      - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: '17'
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
 
       - name: Accept Android SDK licenses
         shell: bash
-        run: yes | sdkmanager --licenses
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager --licenses
 
-      - name: Install Android SDK packages
+      - name: Install Android SDK components
         shell: bash
         run: |
-          sdkmanager --install "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+          set -euo pipefail
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
           sdkmanager --list_installed
 
-      - name: Verify Android SDK
+      - name: Verify Java and Android SDK
         shell: bash
         run: |
-          echo "ANDROID_HOME=${ANDROID_HOME}"
+          set -euo pipefail
+          java -version
+          echo "ANDROID_HOME=${ANDROID_HOME:-not-set}"
+          echo "ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT:-not-set}"
           adb version
           test -d "${ANDROID_HOME}/platforms/android-35"
           test -d "${ANDROID_HOME}/build-tools/35.0.0"
 
-      - name: Install unzip
+      - name: Install ZIP utility
         run: |
           sudo apt-get update
           sudo apt-get install -y unzip
 
-      - name: Find and extract project ZIP
+      - name: Find and extract project archive
         shell: bash
         run: |
+          set -euo pipefail
           ZIP_FILE="$(find . -type f -name 'REDX_AI_HUB_ULTIMATE.zip' -not -path './.git/*' -print -quit)"
           if [ -z "$ZIP_FILE" ]; then
-            echo "::error::REDX_AI_HUB_ULTIMATE.zip was not found in the repository."
+            echo "::error::REDX_AI_HUB_ULTIMATE.zip was not found. Upload it to the repository."
             exit 1
           fi
-          mkdir -p extracted
-          unzip -q "$ZIP_FILE" -d extracted
-          echo "Extracted: $ZIP_FILE"
+          mkdir -p "$GITHUB_WORKSPACE/extracted"
+          unzip -q "$ZIP_FILE" -d "$GITHUB_WORKSPACE/extracted"
+          echo "Archive extracted successfully."
 
-      - name: Locate Android project
+      - name: Locate and validate Android Gradle project
         shell: bash
         run: |
-          SETTINGS_FILE="$(find extracted -type f \( -name settings.gradle -o -name settings.gradle.kts \) -print -quit)"
+          set -euo pipefail
+          SETTINGS_FILE="$(find "$GITHUB_WORKSPACE/extracted" -type f \( -name settings.gradle -o -name settings.gradle.kts \) -print -quit)"
           if [ -z "$SETTINGS_FILE" ]; then
-            echo "::error::No settings.gradle or settings.gradle.kts was found inside the ZIP."
+            echo "::error::No settings.gradle or settings.gradle.kts found in the ZIP. This archive is not a complete Android Gradle project."
             exit 1
           fi
 
           PROJECT_DIR="$(dirname "$SETTINGS_FILE")"
           if [ ! -f "$PROJECT_DIR/app/build.gradle" ] && [ ! -f "$PROJECT_DIR/app/build.gradle.kts" ]; then
-            echo "::error::The app module Gradle file was not found."
+            echo "::error::The app module build.gradle or build.gradle.kts is missing."
             exit 1
           fi
 
+          if [ ! -f "$PROJECT_DIR/build.gradle" ] && [ ! -f "$PROJECT_DIR/build.gradle.kts" ] && [ ! -f "$PROJECT_DIR/gradle/libs.versions.toml" ]; then
+            echo "::warning::No root Gradle build file or version catalog was found. The build may need project-specific configuration."
+          fi
+
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Android project found: $PROJECT_DIR"
+          echo "Found project at: $PROJECT_DIR"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: "8.9"
+          gradle-version: '8.9'
+          cache-disabled: false
 
       - name: Build Debug APK
         shell: bash
         run: |
+          set -euo pipefail
           cd "$PROJECT_DIR"
           if [ -f "./gradlew" ]; then
             chmod +x ./gradlew
-            ./gradlew --no-daemon :app:assembleDebug
+            ./gradlew --no-daemon --stacktrace :app:assembleDebug
           else
-            gradle --no-daemon :app:assembleDebug
+            gradle --no-daemon --stacktrace :app:assembleDebug
           fi
 
-      - name: Collect APK
+      - name: Collect generated APK
         shell: bash
         run: |
+          set -euo pipefail
           mkdir -p "$GITHUB_WORKSPACE/apk-output"
           find "$PROJECT_DIR" -type f -path '*/build/outputs/apk/debug/*.apk' -exec cp {} "$GITHUB_WORKSPACE/apk-output/" \;
           if ! find "$GITHUB_WORKSPACE/apk-output" -type f -name '*.apk' -print -quit | grep -q .; then
-            echo "::error::The build did not produce a Debug APK."
+            echo "::error::Gradle completed but no Debug APK was found."
             exit 1
           fi
+          ls -lh "$GITHUB_WORKSPACE/apk-output"
 
-      - name: Upload APK artifact
+      - name: Upload Debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: REDX-AI-HUB-APK
+          name: REDX-AI-HUB-DEBUG-APK
           path: apk-output/*.apk
           if-no-files-found: error
           retention-days: 14
